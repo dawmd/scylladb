@@ -911,6 +911,97 @@ SEASTAR_THREAD_TEST_CASE(test_read_barrier_aborts_while_waiting_for_the_leader) 
     BOOST_CHECK_THROW(barrier.get(), raft::request_aborted);
 }
 
+// With max_leader_wait, a read barrier gives up when the group loses its majority
+// before the barrier gets the read index from the leader.
+SEASTAR_THREAD_TEST_CASE(test_read_barrier_gives_up_without_a_leader) {
+    auto cluster = get_default_cluster(test_case{ .nodes = 5 });
+    cluster.start_all().get();
+    auto stop = defer([&cluster] noexcept { cluster.stop_all().get(); });
+
+    auto& follower = cluster.get_server(1);
+    follower.wait_for_leader(nullptr).get();
+    follower.read_barrier(nullptr).get();
+
+    // The leader can't confirm the read without a quorum. It steps down after an
+    // election timeout, and no server gets a majority after that.
+    for (size_t i = 2; i < 5; ++i) {
+        cluster.disconnect(i);
+    }
+    BOOST_CHECK_THROW(follower.read_barrier(nullptr, 2 * raft::ELECTION_TIMEOUT).get(), raft::no_known_leader);
+}
+
+// With max_leader_wait, a read barrier gives up when the group loses its majority
+// while the barrier waits to apply the read index. The entries it waits for come
+// only from a leader.
+SEASTAR_THREAD_TEST_CASE(test_read_barrier_gives_up_without_a_leader_while_waiting_to_apply) {
+    auto cluster = get_default_cluster(test_case{ .nodes = 5 });
+    cluster.start_all().get();
+    auto stop = defer([&cluster] noexcept { cluster.stop_all().get(); });
+
+    auto& leader = cluster.get_server(0);
+    auto& follower = cluster.get_server(1);
+    follower.wait_for_leader(nullptr).get();
+    follower.read_barrier(nullptr).get();
+
+    // Hold the follower's applies, so it can't reach the read index.
+    delay_apply = to_raft_id(1);
+    auto release_apply = defer([] noexcept {
+        delay_apply.reset();
+        if (apply_release.waiters()) {
+            apply_release.signal();
+        }
+    });
+    leader.add_entry(create_command(1), raft::wait_type::committed, nullptr).get();
+    apply_entered.wait().get();
+
+    auto barrier = follower.read_barrier(nullptr, 2 * raft::ELECTION_TIMEOUT);
+    // Give the barrier time to get the read index.
+    seastar::sleep(tick_delay).get();
+    BOOST_REQUIRE(!barrier.available());
+
+    for (size_t i = 2; i < 5; ++i) {
+        cluster.disconnect(i);
+    }
+    BOOST_CHECK_THROW(barrier.get(), raft::no_known_leader);
+}
+
+// With max_leader_wait, a read barrier survives a leader change, as long as a new
+// leader comes in time.
+SEASTAR_THREAD_TEST_CASE(test_read_barrier_survives_a_leader_change) {
+    auto cluster = get_default_cluster(test_case{ .nodes = 3 });
+    cluster.start_all().get();
+    auto stop = defer([&cluster] noexcept { cluster.stop_all().get(); });
+
+    auto& leader = cluster.get_server(0);
+    auto& follower = cluster.get_server(1);
+    follower.wait_for_leader(nullptr).get();
+    follower.read_barrier(nullptr).get();
+
+    delay_apply = to_raft_id(1);
+    auto release_apply = defer([] noexcept {
+        delay_apply.reset();
+        if (apply_release.waiters()) {
+            apply_release.signal();
+        }
+    });
+    leader.add_entry(create_command(1), raft::wait_type::committed, nullptr).get();
+    apply_entered.wait().get();
+
+    auto barrier = follower.read_barrier(nullptr, 2 * raft::ELECTION_TIMEOUT);
+    seastar::sleep(tick_delay).get();
+    BOOST_REQUIRE(!barrier.available());
+
+    // The new leader campaigns with a higher term, so the follower forgets the old
+    // leader until the new one contacts it.
+    leader.stepdown(2 * raft::ELECTION_TIMEOUT, to_raft_id(2)).get();
+    BOOST_REQUIRE(eventually_true([&follower] { return follower.current_leader() == to_raft_id(2); }));
+    BOOST_REQUIRE(!barrier.available());
+
+    delay_apply.reset();
+    apply_release.signal();
+    barrier.get();
+}
+
 // A call to raft::server::wait_for_state_change should complete with
 // raft::stopped_error if the server has been aborted, regardless
 // of the state of the passed abort_source.

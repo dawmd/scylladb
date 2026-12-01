@@ -259,12 +259,21 @@ public:
     // The caller may pass a pointer to an abort_source to make the operation abortable.
     // If it passes nullptr, the operation is unabortable.
     //
+    // With `max_leader_wait`, the barrier gives up when this server knows no leader
+    // for that many ticks, e.g. because the group lost its majority. It does so both
+    // before it gets the read index from the leader and while it waits to apply it.
+    // A leader change doesn't end it, as long as a new leader comes in time. Without
+    // `max_leader_wait`, the barrier waits for a leader as long as it takes.
+    //
     // Exceptions:
+    // raft::no_known_leader
+    //     Thrown if this server knows no leader for `max_leader_wait`.
     // raft::request_aborted
     //     Thrown if abort is requested before the operation finishes.
     // raft::stopped_error
     //     Thrown if abort() was called on the server instance.
-    virtual future<> read_barrier(seastar::abort_source* as) = 0;
+    virtual future<> read_barrier(seastar::abort_source* as,
+            std::optional<logical_clock::duration> max_leader_wait = std::nullopt) = 0;
 
     // Waits until the entry with the given index is applied to the local state machine.
     //

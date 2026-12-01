@@ -265,7 +265,7 @@ public:
     future<> abort(sstring reason) override;
     bool is_alive() const override;
     term_t get_current_term() const override;
-    future<> read_barrier(seastar::abort_source* as) override;
+    future<> read_barrier(seastar::abort_source* as, std::optional<logical_clock::duration> max_leader_wait) override;
     future<> wait_for_apply(index_t idx, seastar::abort_source* as) override;
     void wait_until_candidate() override;
     future<> wait_election_done() override;
@@ -299,6 +299,8 @@ private:
     server::configuration _config;
     std::optional<promise<>> _stepdown_promise;
     std::optional<shared_promise<>> _leader_promise;
+    // Resolved when this server stops knowing a leader.
+    std::optional<shared_promise<>> _leader_lost_promise;
     std::optional<awaited_conf_change> _non_joint_conf_commit_promise;
     std::optional<shared_promise<>> _state_change_promise;
     // Index of the last entry applied to `_state_machine`.
@@ -476,6 +478,21 @@ private:
     void remove_from_rpc_config(const server_address& srv);
 
     future<> wait_for_leader(seastar::abort_source* as, bool reset) override;
+    // Like wait_for_leader(), but throws no_known_leader once this server has known
+    // no leader for `max` ticks.
+    future<> wait_for_leader_within(logical_clock::duration max, seastar::abort_source* as);
+    // Resolves when this server knows no leader: at once if it knows none already.
+    future<> wait_for_leader_loss(seastar::abort_source* as);
+    // Like wait_for_apply(), but throws no_known_leader once this server has known
+    // no leader for `max_leader_wait` ticks.
+    future<> wait_for_apply_with_leader(index_t idx, seastar::abort_source* as, logical_clock::duration max_leader_wait);
+    // Aborts `as` after `ticks` ticks and sets `aborted`, unless `as` is aborted first.
+    future<> abort_after_ticks(logical_clock::duration ticks, abort_source& as, bool& aborted);
+    // Aborts `as` and stores the error in `ex` once this server has known no leader
+    // for `max_leader_wait` ticks. Returns when `as` is aborted.
+    future<> abort_without_leader(logical_clock::duration max_leader_wait, abort_source& as, std::exception_ptr& ex);
+    // Forgets the leader this follower knows, and wakes up wait_for_leader_loss().
+    void forget_leader();
 
     future<> wait_for_state_change(seastar::abort_source* as) override;
 
@@ -521,8 +538,11 @@ private:
     // Call a function on a current leader until it returns done{}.
     // Handles aborts and leader changes, adds a delay between
     // iterations to protect against tight loops.
+    // With `max_leader_wait`, waits for an unknown leader only that many ticks; see
+    // wait_for_leader_within().
     template <LeaderAction AsyncAction>
-    future<> do_on_leader_with_retries(seastar::abort_source* as, AsyncAction&& action);
+    future<> do_on_leader_with_retries(seastar::abort_source* as, AsyncAction&& action,
+            std::optional<logical_clock::duration> max_leader_wait = std::nullopt);
 
     // Makes the order in which callers enter add_entry() the order in which their
     // entries are appended to the log. Taken only on the non-forwarding path.
@@ -670,7 +690,7 @@ future<> server_impl::wait_for_leader(seastar::abort_source* as, bool reset) {
     check_not_aborted();
 
     if (reset) {
-        _fsm->forget_leader();
+        forget_leader();
     }
     if (_fsm->current_leader()) {
         co_return;
@@ -686,6 +706,111 @@ future<> server_impl::wait_for_leader(seastar::abort_source* as, bool reset) {
         co_await (as ? _leader_promise->get_shared_future(*as) : _leader_promise->get_shared_future());
     } catch (abort_requested_exception&) {
         throw request_aborted(format("Aborted while waiting for leader on server: {}, latest applied entry: {}", _id, _applied_idx));
+    }
+}
+
+future<> server_impl::wait_for_leader_within(logical_clock::duration max, seastar::abort_source* as) {
+    check_not_aborted();
+    if (_fsm->current_leader()) {
+        co_return;
+    }
+
+    abort_source wait_as;
+    optimized_optional<abort_source::subscription> sub;
+    if (as) {
+        sub = as->subscribe([&wait_as] () noexcept {
+            wait_as.request_abort();
+        });
+        if (!sub) {
+            throw request_aborted(format("Aborted before waiting for leader on server: {}", _id));
+        }
+    }
+    bool timed_out = false;
+    auto timer = abort_after_ticks(max, wait_as, timed_out);
+
+    auto f = co_await coroutine::as_future(wait_for_leader(&wait_as, false));
+    // Stops the timer.
+    wait_as.request_abort();
+    co_await std::move(timer);
+    if (timed_out && !(as && as->abort_requested()) && f.failed()) {
+        f.ignore_ready_future();
+        logger.trace("[{}] no leader is known after {} ticks", _tag, max.count());
+        throw no_known_leader(_id, max);
+    }
+    co_return co_await std::move(f);
+}
+
+future<> server_impl::abort_after_ticks(logical_clock::duration ticks, abort_source& as, bool& aborted) {
+    try {
+        for (auto i = 0; i < ticks.count(); ++i) {
+            co_await wait_for_next_tick(&as);
+        }
+    } catch (...) {
+        // `as` was aborted, or the server stopped.
+        co_return;
+    }
+    aborted = true;
+    as.request_abort();
+}
+
+future<> server_impl::wait_for_apply_with_leader(index_t idx, seastar::abort_source* as,
+        logical_clock::duration max_leader_wait) {
+    abort_source apply_as;
+    optimized_optional<abort_source::subscription> sub;
+    if (as) {
+        sub = as->subscribe([&apply_as] () noexcept {
+            apply_as.request_abort();
+        });
+        if (!sub) {
+            throw request_aborted(format("Aborted before waiting for apply on server: {}", _id));
+        }
+    }
+    std::exception_ptr leader_ex;
+    auto watcher = abort_without_leader(max_leader_wait, apply_as, leader_ex);
+    auto f = co_await coroutine::as_future(wait_for_apply(idx, &apply_as));
+    // Stops the watcher.
+    apply_as.request_abort();
+    co_await std::move(watcher);
+    if (leader_ex) {
+        f.ignore_ready_future();
+        std::rethrow_exception(leader_ex);
+    }
+    co_return co_await std::move(f);
+}
+
+future<> server_impl::abort_without_leader(logical_clock::duration max_leader_wait, abort_source& as, std::exception_ptr& ex) {
+    try {
+        while (true) {
+            co_await wait_for_leader_loss(&as);
+            co_await wait_for_leader_within(max_leader_wait, &as);
+        }
+    } catch (...) {
+        if (!as.abort_requested()) {
+            ex = std::current_exception();
+            as.request_abort();
+        }
+    }
+}
+
+future<> server_impl::wait_for_leader_loss(seastar::abort_source* as) {
+    check_not_aborted();
+    if (!_fsm->current_leader()) {
+        co_return;
+    }
+    if (!_leader_lost_promise) {
+        _leader_lost_promise.emplace();
+    }
+    try {
+        co_await (as ? _leader_lost_promise->get_shared_future(*as) : _leader_lost_promise->get_shared_future());
+    } catch (abort_requested_exception&) {
+        throw request_aborted(format("Aborted while waiting for the loss of the leader on server: {}", _id));
+    }
+}
+
+void server_impl::forget_leader() {
+    _fsm->forget_leader();
+    if (_leader_lost_promise && !_fsm->current_leader()) {
+        std::exchange(_leader_lost_promise, std::nullopt)->set_value();
     }
 }
 
@@ -969,7 +1094,8 @@ future<add_entry_reply> server_impl::execute_add_entry(server_id from, command c
 }
 
 template <LeaderAction AsyncAction>
-future<> server_impl::do_on_leader_with_retries(seastar::abort_source* as, AsyncAction&& action) {
+future<> server_impl::do_on_leader_with_retries(seastar::abort_source* as, AsyncAction&& action,
+        std::optional<logical_clock::duration> max_leader_wait) {
     server_id leader = _fsm->current_leader();
 
     check_not_aborted();
@@ -982,7 +1108,11 @@ future<> server_impl::do_on_leader_with_retries(seastar::abort_source* as, Async
         }
         check_not_aborted();
         if (leader == server_id{}) {
-            co_await wait_for_leader(as, false);
+            if (max_leader_wait) {
+                co_await wait_for_leader_within(*max_leader_wait, as);
+            } else {
+                co_await wait_for_leader(as, false);
+            }
             leader = _fsm->current_leader();
             continue;
         }
@@ -1016,7 +1146,7 @@ future<> server_impl::do_on_leader_with_retries(seastar::abort_source* as, Async
                 // so we only lose a round trip.
                 if (_fsm->current_leader() == leader) {
                     logger.trace("[{}] forgetting the leader {}, which says it isn't one", _tag, leader);
-                    _fsm->forget_leader();
+                    forget_leader();
                 }
                 leader = server_id{};
             } else {
@@ -1741,6 +1871,9 @@ future<> server_impl::process_fsm_output(index_t& last_stable, fsm_output&& batc
     if (_leader_promise && _fsm->current_leader()) {
         std::exchange(_leader_promise, std::nullopt)->set_value();
     }
+    if (_leader_lost_promise && !_fsm->current_leader()) {
+        std::exchange(_leader_lost_promise, std::nullopt)->set_value();
+    }
     if (_state_change_promise && batch.state_changed) {
         std::exchange(_state_change_promise, std::nullopt)->set_value();
     }
@@ -2173,9 +2306,14 @@ future<read_barrier_reply> server_impl::get_read_idx(server_id leader, seastar::
     }
 }
 
-future<> server_impl::read_barrier(seastar::abort_source* as) {
+future<> server_impl::read_barrier(seastar::abort_source* as, std::optional<logical_clock::duration> max_leader_wait) {
     logger.trace("[{}] read_barrier start", _tag);
     index_t read_idx;
+
+    // Without a leader, the entries we wait for may never come.
+    auto wait_for_apply_at = [&] (index_t idx) {
+        return max_leader_wait ? wait_for_apply_with_leader(idx, as, *max_leader_wait) : wait_for_apply(idx, as);
+    };
 
     co_await do_on_leader_with_retries(as, [&](const server_id& leader) -> future<do_on_leader_result> {
         auto applied = _applied_idx;
@@ -2201,7 +2339,7 @@ future<> server_impl::read_barrier(seastar::abort_source* as) {
             // committed any entries yet, so wait for any entry to be
             // committed (if non were since start of the attempt) and retry.
             logger.trace("[{}] read_barrier leader not ready", _tag);
-            co_await wait_for_apply(++applied, as);
+            co_await wait_for_apply_at(++applied);
             co_return retry_now{};
         }
         if (std::holds_alternative<raft::not_a_leader>(res)) {
@@ -2209,10 +2347,10 @@ future<> server_impl::read_barrier(seastar::abort_source* as) {
         }
         read_idx = std::get<index_t>(res);
         co_return done{};
-    });
+    }, max_leader_wait);
 
     logger.trace("[{}] read_barrier read index {}, applied index {}", _tag, read_idx, _applied_idx);
-    co_return co_await wait_for_apply(read_idx, as);
+    co_return co_await wait_for_apply_at(read_idx);
 }
 
 void server_impl::abort_snapshot_transfer(server_id id) {
@@ -2368,6 +2506,9 @@ future<> server_impl::abort(sstring reason) {
 
     if (_leader_promise) {
         _leader_promise->set_exception(stopped_error(*_aborted));
+    }
+    if (_leader_lost_promise) {
+        _leader_lost_promise->set_exception(stopped_error(*_aborted));
     }
     if (_tick_promise) {
         _tick_promise->set_exception(stopped_error(*_aborted));
