@@ -158,7 +158,8 @@ class groups_manager : public peering_sharded_service<groups_manager> {
     struct raft_group_state : public boost::intrusive::list_base_hook<boost::intrusive::link_mode<boost::intrusive::auto_unlink>> {
         // The tablet the group serves, or the resizing parent tablet of a child group.
         // update() sets it for every group it finds hosted on this shard, and resets it
-        // for the others, which it then deletes.
+        // for the others, which it then deletes. It does so in the same synchronous step
+        // that installs the tables' new effective_replication_maps, so it matches them.
         std::optional<locator::global_tablet_id> tablet;
         lw_shared_ptr<gate> gate = nullptr;
         raft::server* server = nullptr;
@@ -306,6 +307,21 @@ class groups_manager : public peering_sharded_service<groups_manager> {
     // Deletes every raft::server of this shard and waits for that.
     future<> stop_shard();
 
+    // Why catch_up_groups() shouldn't catch up with the leader of the group, or nullopt if
+    // it should: the group is being deleted, or this replica isn't a voter of it at its
+    // tablet's current stage.
+    std::optional<sstring> catch_up_skip_reason(const raft_group_state& state) const;
+
+    // Watches the read barrier of catch_up_groups() on the group, and aborts `catch_up_as`
+    // when the barrier won't end:
+    // - Once catch_up_skip_reason() gives a reason, e.g. this replica stopped being a voter.
+    //   The leader may then stop sending it entries. Returns normally then.
+    // - Once `server` has known no leader for three election timeouts, e.g. because the
+    //   group lost its majority. Fails then.
+    // Checks every second, until `stop` is aborted.
+    future<> watch_catch_up(raft::group_id gid, const raft_group_state& state, raft::server& server,
+            abort_source& stop, abort_source& catch_up_as);
+
     // Makes the pending replica of a tablet at sc_snapshot_transfer catch up with the
     // group's leader, with a read barrier. Called through the wait_for_snapshot_transfer
     // RPC, on the pending replica.
@@ -382,6 +398,23 @@ public:
     future<> stepdown_leaders();
 
     future<> wait_for_groups_to_start(lowres_clock::time_point timeout);
+
+    // Waits for the raft groups of this shard to start, and makes each catch up with
+    // its leader, with one read barrier per group. Called at boot, so that a restarted
+    // node doesn't serve until its replicas can again help the leaders commit.
+    // Otherwise a rolling restart could take down the next node while this one still
+    // lags. The leader of a group then can't commit writes until this replica catches up.
+    //
+    // Skips a group:
+    // - in which this replica isn't a voter at its tablet's stage: it doesn't help the
+    //   leader commit, and outside the configuration it wouldn't get the entries the
+    //   barrier waits for.
+    // - which knows no leader for three election timeouts once started, before or during its
+    //   barrier, e.g. because it lost its majority.
+    // Both are checked every second while the barrier runs; see watch_catch_up().
+    // Gives up on every group still starting or catching up once `as` is aborted.
+    // Never fails: a group that didn't catch up only gets a log message.
+    future<> catch_up_groups(abort_source& as);
 
     // Called by tablet cleanup, the point at which a replica has definitively left the
     // group, before the tablet's storage is removed.

@@ -18,6 +18,7 @@
 
 #include <seastar/util/closeable.hh>
 #include <seastar/core/abort_source.hh>
+#include <seastar/core/abort_on_expiry.hh>
 #include <seastar/core/sleep.hh>
 #include <seastar/core/sstring.hh>
 #include "clocks-impl.hh"
@@ -38,6 +39,7 @@
 #include "types/types.hh"
 #include "utils/assert.hh"
 #include "utils/build_id.hh"
+#include "utils/chain_abort_source.hh"
 #include "utils/only_on_shard0.hh"
 #include "utils/UUID_gen.hh"
 #include "supervisor.hh"
@@ -2692,11 +2694,17 @@ To start the scylla server proper, simply invoke as: scylla server (or just scyl
             // defers to join_cluster(), other nodes see it as dead in all raft groups, so the
             // tablets' raft groups can't get a leader. Don't wait for them in vain then.
             if (raft_gr.local().is_group0_alive()) {
-                groups_manager.invoke_on_all([](service::strong_consistency::groups_manager& m) {
-                    return m.wait_for_groups_to_start(lowres_clock::now() + std::chrono::seconds(30)).handle_exception([] (auto&& e) {
-                        startlog.warn("Not all Raft groups started: {}", e);
-                    });
+                // Wait for the groups to start. Their logs may lag behind while this node was
+                // down, so also catch up before the node reports it's up. Then a rolling
+                // restart waits for it before it restarts the next node.
+                // Allow abort, so that a stop signal doesn't wait for the timeout.
+                stop_signal.ready(true);
+                groups_manager.invoke_on_all([&stop_signal](service::strong_consistency::groups_manager& m) -> future<> {
+                    abort_on_expiry aoe(lowres_clock::now() + std::chrono::minutes(5));
+                    const auto stop_sub = utils::chain_abort_source(aoe.abort_source(), stop_signal.as_local_abort_source());
+                    co_await m.catch_up_groups(aoe.abort_source());
                 }).get();
+                stop_signal.ready(false);
             }
 
             api::set_server_client_routes(ctx, client_routes).get();
