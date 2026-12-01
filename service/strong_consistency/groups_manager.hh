@@ -157,6 +157,11 @@ class groups_manager : public peering_sharded_service<groups_manager> {
     // try_acquire_server(), acquire_server(), or from a control operation.
     struct raft_group_state : public boost::intrusive::list_base_hook<boost::intrusive::link_mode<boost::intrusive::auto_unlink>> {
         bool has_tablet = false;
+        // The tablet the group serves, or the resizing parent tablet of a child group.
+        // update() refreshes it, together with `has_tablet`, in the same synchronous
+        // step that installs the tables' new effective_replication_maps, so it matches
+        // them while `has_tablet` is set. Set on the group's first update().
+        std::optional<locator::global_tablet_id> tablet;
         lw_shared_ptr<gate> gate = nullptr;
         raft::server* server = nullptr;
         // Of the table of this tablet; expires when the table is dropped.
@@ -187,6 +192,9 @@ class groups_manager : public peering_sharded_service<groups_manager> {
         // coordinator retries a failed attempt on every replica, and the retry supersedes
         // the calls of the previous attempt that are still running.
         lw_shared_ptr<abort_source> migration_rpc_as;
+
+        // Aborts catch_up_groups()'s read barrier on the group. Set while it runs.
+        abort_source* catch_up_as = nullptr;
     };
 
     netw::messaging_service& _ms;
@@ -379,6 +387,22 @@ public:
     future<> stepdown_leaders();
 
     future<> wait_for_groups_to_start(lowres_clock::time_point timeout);
+
+    // Waits for the raft groups of this shard to start, and makes each catch up with
+    // its leader, with one read barrier per group. Called at boot, so that a restarted
+    // node doesn't serve until its replicas can again help the leaders commit.
+    // Otherwise a rolling restart could take down the next node while this one still
+    // lags. The leader of a group then can't commit writes until this replica catches up.
+    //
+    // Skips a group:
+    // - in which this replica isn't a voter at its tablet's stage: it doesn't help the
+    //   leader commit, and outside the configuration it wouldn't get the entries the
+    //   barrier waits for. update() stops the barrier if the replica stops being a voter.
+    // - which knows no leader for a few seconds once started, before or during its
+    //   barrier, e.g. because it lost its majority.
+    // Gives up on every group still starting or catching up once `as` is aborted.
+    // Never fails: a group that didn't catch up only gets a log message.
+    future<> catch_up_groups(abort_source& as);
 
     // Called by tablet cleanup, the point at which a replica has definitively left the
     // group, before the tablet's storage is removed.

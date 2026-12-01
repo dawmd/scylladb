@@ -574,6 +574,145 @@ future<> groups_manager::wait_for_groups_to_start(lowres_clock::time_point timeo
     }
 }
 
+namespace {
+
+// Whether `replica` is a voter of the group's configuration at this stage, as the
+// stage's migration step makes it. Agrees with the configuration that
+// sync_raft_group_config() drives the group to, but tells replicas apart by shard
+// too: the leaving and the pending replica of an intra-node migration share a host.
+bool is_raft_voter(const locator::tablet_info& tinfo,
+        const locator::tablet_transition_info* trinfo,
+        const locator::tablet_replica& replica) {
+    if (!trinfo) {
+        return locator::contains(tinfo.replicas, replica);
+    }
+
+    switch (trinfo->stage) {
+        case tablet_transition_stage::start_migration:
+        case tablet_transition_stage::sc_add_nonvoter:
+        case tablet_transition_stage::sc_snapshot_transfer:
+        case tablet_transition_stage::sc_rollback:
+        case tablet_transition_stage::sc_remove_pending:
+        case tablet_transition_stage::cleanup_target:
+        case tablet_transition_stage::revert_migration:
+            return locator::contains(tinfo.replicas, replica);
+
+        case tablet_transition_stage::sc_become_voter:
+        case tablet_transition_stage::use_new:
+        case tablet_transition_stage::cleanup:
+        case tablet_transition_stage::end_migration:
+            return locator::contains(trinfo->next, replica);
+
+        // These stages don't change the group's configuration.
+        case tablet_transition_stage::write_both_read_old_fallback_cleanup:
+        case tablet_transition_stage::rebuild_repair:
+        case tablet_transition_stage::repair:
+        case tablet_transition_stage::end_repair:
+        case tablet_transition_stage::restore:
+            return locator::contains(tinfo.replicas, replica);
+    }
+    on_internal_error(logger, format("is_raft_voter: unknown tablet transition stage {}",
+            static_cast<int>(trinfo->stage)));
+}
+
+} // anonymous namespace
+
+future<> groups_manager::catch_up_groups(abort_source& as) {
+    if (!_started || !_features.strongly_consistent_tables) {
+        co_return;
+    }
+
+    abort_source local_as;
+    const auto caller_sub = utils::chain_abort_source(local_as, as);
+    const auto stop_sub = utils::chain_abort_source(local_as, _as);
+
+    const auto start = lowres_clock::now();
+    size_t caught_up = 0;
+    size_t failed = 0;
+
+    logger.info("catch_up_groups(): catching up with the leaders of {} raft group(s)", _raft_groups.size());
+
+    co_await utils::get_local_injector().inject("sc_catch_up_groups_pause",
+            utils::wait_for_message(std::chrono::minutes(5)));
+
+    co_await coroutine::parallel_for_each(_raft_groups, [&] (auto& entry) -> future<> {
+        auto& [gid, state] = entry;
+
+        // The holder also pins the entry: its erase waits for the gate.
+        auto gate_holder = state.gate->try_hold();
+        if (!gate_holder) {
+            logger.debug("catch_up_groups(): group id {}: the raft group is being deleted, skipping", gid);
+            co_return;
+        }
+
+        // Only a voter helps the leader commit, and only a member gets the entries the
+        // barrier waits for. No preemption from here until `catch_up_as` is set, so the
+        // update() which makes this replica stop being a voter aborts the barrier.
+        const auto& tm = _db.get_token_metadata();
+        if (!state.has_tablet || !tm.tablets().has_tablet_map(state.tablet->table)) {
+            logger.debug("catch_up_groups(): group id {}: the raft group is being deleted, skipping", gid);
+            co_return;
+        }
+        const auto tablet = *state.tablet;
+        const auto& tmap = tm.tablets().get_tablet_map(tablet.table);
+        const auto* trinfo = tmap.get_tablet_transition_info(tablet.tablet);
+        const auto this_replica = locator::tablet_replica{
+            .host = tm.get_my_id(),
+            .shard = this_shard_id(),
+        };
+        if (!is_raft_voter(tmap.get_tablet_info(tablet.tablet), trinfo, this_replica)) {
+            logger.debug("catch_up_groups(): group id {}: this replica is not a voter of tablet {} {}, skipping",
+                gid, tablet, trinfo ? fmt::format("at stage {}", trinfo->stage) : std::string("out of transition"));
+            co_return;
+        }
+
+        abort_source group_as;
+        const auto local_sub = utils::chain_abort_source(group_as, local_as);
+        state.catch_up_as = &group_as;
+        const auto clear_catch_up_as = defer([&state] () noexcept {
+            state.catch_up_as = nullptr;
+        });
+
+        try {
+            // Groups start in the background. Wait for the start that created this gate, as
+            // acquire_server() does: the holder protects the server it creates. The start
+            // waits up to a minute for the group's first leader; see wait_for_first_leader().
+            co_await state.server_control_op.get_future(group_as);
+            raft_server srv(state, std::move(*gate_holder));
+            // A group which lost its majority has no leader, and wouldn't get one
+            // until enough replicas come back. Don't wait for it then. The wait
+            // leaves time for an election, e.g. after a leadership transfer.
+            co_await srv.server().read_barrier(&group_as, 3 * raft::ELECTION_TIMEOUT);
+            ++caught_up;
+            logger.debug("catch_up_groups(): group id {}: caught up", gid);
+        } catch (const raft::no_known_leader&) {
+            ++failed;
+            logger.warn("catch_up_groups(): group id {}: no leader is known, skipping", gid);
+        } catch (const raft::stopped_error&) {
+            // The manager is stopping, or the group is being deleted.
+            ++failed;
+            logger.debug("catch_up_groups(): group id {}: the raft server stopped, skipping: {:t}",
+                gid, std::current_exception());
+        } catch (...) {
+            if (_as.abort_requested()) {
+                ++failed;
+                logger.debug("catch_up_groups(): group id {}: stopped, the manager is stopping: {:t}",
+                    gid, std::current_exception());
+            } else if (group_as.abort_requested() && !local_as.abort_requested()) {
+                logger.debug("catch_up_groups(): group id {}: this replica stopped being a voter of tablet {}, skipping",
+                    gid, tablet);
+            } else {
+                ++failed;
+                logger.warn("catch_up_groups(): group id {}: failed to catch up with the leader: {:t}",
+                    gid, std::current_exception());
+            }
+        }
+    });
+
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(lowres_clock::now() - start);
+    logger.info("catch_up_groups(): {} raft group(s) caught up, {} failed to, in {}", caught_up, failed, elapsed);
+}
+
 future<> groups_manager::cleanup_group(global_tablet_id tablet, raft::group_id group_id) {
     if (const auto it = _raft_groups.find(group_id); it != _raft_groups.end()) {
         if (it->second.gate && !it->second.gate->is_closed()) {
@@ -1344,6 +1483,12 @@ void groups_manager::update(token_metadata_ptr new_tm) {
 
             auto& state = _raft_groups[id];
             state.has_tablet = true;
+            state.tablet = tablet;
+            if (state.catch_up_as && !is_raft_voter(tablet_map.get_tablet_info(tid), tablet_map.get_tablet_transition_info(tid), this_replica)) {
+                logger.debug("update(): this replica stopped being a voter of tablet {}, group id {}, stopping its catch-up",
+                        tablet, id);
+                state.catch_up_as->request_abort();
+            }
             // During a migration within the rack, both the leaving and the pending replica may
             // be listed; Raft takes whichever is a voter.
             auto priority_members = preferred_leaders(*preferred_rack,
