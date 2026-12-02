@@ -2639,6 +2639,51 @@ BOOST_AUTO_TEST_CASE(test_ping_leader) {
     BOOST_CHECK(C.current_leader());
 }
 
+// A leader which lost its quorum steps down and campaigns with pre-votes. A pre-vote
+// doesn't change the term, and a follower keeps a leader it sees alive. So the
+// follower must forget the leader when the leader campaigns, or it would keep it.
+BOOST_AUTO_TEST_CASE(test_follower_forgets_campaigning_leader) {
+    auto fcfg = fsm_cfg;
+    fcfg.enable_prevoting = true;
+    discrete_failure_detector fd;
+    server_id A_id = id(), B_id = id(), C_id = id(), D_id = id(), E_id = id();
+    raft::configuration cfg = config_from_ids({A_id, B_id, C_id, D_id, E_id});
+    raft::log log{raft::snapshot_descriptor{.config = cfg}};
+    fsm_debug A(A_id, term_t{}, server_id{}, log, fd, fcfg);
+    fsm_debug B(B_id, term_t{}, server_id{}, log, fd, fcfg);
+    fsm_debug C(C_id, term_t{}, server_id{}, log, fd, fcfg);
+    fsm_debug D(D_id, term_t{}, server_id{}, log, fd, fcfg);
+    fsm_debug E(E_id, term_t{}, server_id{}, log, fd, fcfg);
+
+    election_timeout(A);
+    communicate(A, B, C, D, E);
+    BOOST_CHECK(A.is_leader());
+    BOOST_CHECK(B.current_leader() == A_id);
+    const auto term = B.get_current_term();
+
+    // Another server's pre-vote doesn't make B forget its leader.
+    B.step(C_id, raft::vote_request{term + term_t{1}, index_t{}, term_t{}, true});
+    BOOST_CHECK(B.current_leader() == A_id);
+
+    // A loses its quorum and steps down within an election timeout. B still
+    // sees A alive, so it keeps A.
+    fd.mark_dead(C_id);
+    fd.mark_dead(D_id);
+    fd.mark_dead(E_id);
+    for (int i = 0; i < raft::ELECTION_TIMEOUT.count() && A.is_leader(); ++i) {
+        A.tick();
+    }
+    BOOST_REQUIRE(A.is_follower());
+    BOOST_CHECK(B.current_leader() == A_id);
+
+    // A campaigns. B forgets it, and doesn't change its term.
+    make_candidate(A);
+    BOOST_CHECK(A.is_prevote_candidate());
+    communicate(A, B);
+    BOOST_CHECK(B.current_leader() == server_id{});
+    BOOST_CHECK_EQUAL(B.get_current_term(), term);
+}
+
 BOOST_AUTO_TEST_CASE(test_state_change_notifications) {
     discrete_failure_detector fd;
 
