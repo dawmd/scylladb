@@ -64,8 +64,8 @@ struct awaited_conf_change {
 //   the leader it knows, if any. Retry on that leader. If the leader is the
 //   same as current, waits for a tick to avoid tight loops (e.g. when a
 //   transient_error redirects us back to the same node).
-// retry_later: the server we asked couldn't be reached. Retry on the
-//   leader this server knows.
+// retry_later: the server we asked couldn't be reached. Wait for a tick
+//   and retry on the leader this server knows by then.
 // retry_now: retry immediately on the current leader. The action already
 //   waited for state to advance (e.g. wait_for_apply), so no tick needed.
 // done: the action completed successfully, stop retrying.
@@ -1023,6 +1023,7 @@ future<> server_impl::do_on_leader_with_retries(seastar::abort_source* as, Async
                 leader = r->leader;
             }
         } else if (std::holds_alternative<retry_later>(result)) {
+            co_await wait_for_next_tick(as);
             leader = server_id{};
         }
         // retry_now: just loop back immediately
@@ -2189,7 +2190,9 @@ future<> server_impl::read_barrier(seastar::abort_source* as) {
             // server.
             //
             // Only the fsm knows who leads, so we retry with the leader
-            // it knows.
+            // it knows. Wait for a tick first. By then the fsm may know a
+            // new leader. Otherwise we would retry in a tight loop while
+            // the server can't be reached.
             logger.trace("[{}] read_barrier on {} resulted in {}; retrying", _tag, leader, e);
             co_return retry_later{};
         }
