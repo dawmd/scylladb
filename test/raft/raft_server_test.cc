@@ -840,6 +840,40 @@ SEASTAR_THREAD_TEST_CASE(test_wait_for_leader_with_reset) {
     BOOST_CHECK(follower.current_leader() != raft::server_id{});
 }
 
+// A leader which lost its quorum steps down. A follower which still sees it alive
+// keeps it as its leader. When the follower forwards a request to it, the old leader
+// answers that it isn't the leader and knows none. The follower must forget it then.
+// Otherwise it would keep sending the request back to the old leader.
+SEASTAR_THREAD_TEST_CASE(test_forwarding_forgets_a_leader_which_says_it_isnt_one) {
+    auto cluster = get_default_cluster(test_case{ .nodes = 5 });
+    cluster.start_all().get();
+    auto stop = defer([&cluster] noexcept { cluster.stop_all().get(); });
+    // The test ticks the leader by hand, so it decides when the leader steps down. The
+    // follower isn't ticked, so it doesn't forget the leader on its own.
+    cluster.pause_tickers();
+
+    auto& leader = cluster.get_server(0);
+    auto& follower = cluster.get_server(1);
+    follower.wait_for_leader(nullptr).get();
+    BOOST_REQUIRE(follower.current_leader() == to_raft_id(0));
+
+    for (size_t i = 2; i < 5; ++i) {
+        cluster.disconnect(i);
+    }
+    for (int i = 0; i < raft::ELECTION_TIMEOUT.count(); ++i) {
+        leader.tick();
+    }
+    BOOST_REQUIRE(eventually_true([&leader] { return !leader.is_leader(); }));
+    BOOST_REQUIRE(follower.current_leader() == to_raft_id(0));
+
+    abort_source as;
+    auto barrier = follower.read_barrier(&as);
+    BOOST_CHECK(eventually_true([&follower] { return follower.current_leader() == raft::server_id{}; }));
+    BOOST_CHECK(!barrier.available());
+    as.request_abort();
+    BOOST_CHECK_THROW(barrier.get(), raft::request_aborted);
+}
+
 // A call to raft::server::wait_for_state_change should complete with
 // raft::stopped_error if the server has been aborted, regardless
 // of the state of the passed abort_source.

@@ -998,6 +998,27 @@ future<> server_impl::do_on_leader_with_retries(seastar::abort_source* as, Async
                 // to itself and we haven't learned of a new leader yet.
                 co_await wait_for_next_tick(as);
                 leader = server_id{};
+            } else if (!r->leader) {
+                // 6.2 Routing requests to the leader
+                //
+                // A leader in Raft steps down if an election timeout
+                // elapses without a successful round of heartbeats to a
+                // majority of its cluster; this allows clients to retry
+                // their requests with another server.
+                //
+                // The server we asked doesn't lead and knows no leader.
+                // For example, it stepped down like that. If we still take
+                // it for our leader, forget it. Otherwise wait_for_leader()
+                // would return it again, and we would ask it in a loop.
+                // The reply may be stale: the server may have been elected
+                // again since it sent it. Forgetting it is still safe.
+                // wait_for_leader() pings the peers, and the leader answers,
+                // so we only lose a round trip.
+                if (_fsm->current_leader() == leader) {
+                    logger.trace("[{}] forgetting the leader {}, which says it isn't one", _tag, leader);
+                    _fsm->forget_leader();
+                }
+                leader = server_id{};
             } else {
                 leader = r->leader;
             }

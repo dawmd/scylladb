@@ -1028,6 +1028,32 @@ void fsm::step(server_id from, Message&& msg) {
         }
     }
 
+    if constexpr (std::is_same_v<Message, vote_request>) {
+        // 6.2 Routing requests to the leader
+        //
+        // Followers keep track of the leader's identity so that
+        // they can redirect or proxy clients. They must discard
+        // this information when starting a new election or when
+        // the term changes. Otherwise, they might needlessly delay
+        // clients.
+        //
+        // A server which campaigns doesn't lead any more. For
+        // example, it stepped down because it lost its quorum. It
+        // can't lead again without winning an election, and that
+        // starts a new term. A vote request with a newer term
+        // changes our term, so we have already forgotten the
+        // leader above. A pre-vote request doesn't change our term
+        // (9.6 Preventing disruptions when a server rejoins the
+        // cluster). We also keep a leader while the failure
+        // detector says it's alive (see tick()). Without this
+        // check, we would keep a server which doesn't lead as our
+        // leader and send it requests it can't serve.
+        if (current_leader() == from) {
+            logger.trace("{} [term: {}] forgetting the leader {}, which campaigns", _tag, _current_term, from);
+            forget_leader();
+        }
+    }
+
     auto visitor = [this, from, msg = std::move(msg)](const auto& state) mutable {
         this->step(from, state, std::move(msg));
     };
