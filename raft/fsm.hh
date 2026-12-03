@@ -184,6 +184,10 @@ class fsm;
 // leader.
 struct follower {
     server_id current_leader;
+    // The commit index which current_leader sent in its latest append
+    // request, before we clamped it to our log. Unset until the first
+    // append request from current_leader. See fsm::leader_commit_idx().
+    std::optional<index_t> leader_commit_idx;
 };
 struct candidate {
      // Votes received during an election round.
@@ -703,14 +707,38 @@ public:
         }
     }
 
-    // Forget the leader this follower knows of, so that current_leader()
-    // is empty until a leader sends us a message again. For a caller which
-    // knows from outside of raft that the reported leader is gone - e.g. it
-    // was removed from the configuration - but this follower hasn't heard
-    // from the new leader yet. Does nothing on a leader or a candidate.
+    // How far the leader had committed when it last told us. A follower
+    // which has applied up to this index has caught up with its leader, as
+    // of that moment. The leader's commit index is always committed, so
+    // the index is safe to wait for, even if the leader was deposed since.
+    //
+    // A follower learns it only from an append request. install_snapshot
+    // carries only the snapshot index, and the leader may have committed
+    // much more since it took the snapshot. A lagging follower gets a
+    // snapshot first, and must not believe it has caught up then.
+    //
+    // Returns the commit index on a leader. Returns nothing on a candidate,
+    // and on a follower which has got no append request from its current
+    // leader yet.
+    std::optional<index_t> leader_commit_idx() const {
+        if (is_leader()) {
+            return _commit_idx;
+        } else if (is_candidate()) {
+            return std::nullopt;
+        } else {
+            return follower_state().leader_commit_idx;
+        }
+    }
+
+    // Forget the leader this follower knows of, and its commit index, so
+    // that current_leader() is empty until a leader sends us a message
+    // again. For a caller which knows from outside of raft that the
+    // reported leader is gone - e.g. it was removed from the configuration -
+    // but this follower hasn't heard from the new leader yet. Does nothing
+    // on a leader or a candidate.
     void forget_leader() {
         if (is_follower()) {
-            follower_state().current_leader = server_id{};
+            follower_state() = follower{};
         }
     }
 

@@ -4863,3 +4863,61 @@ BOOST_AUTO_TEST_CASE(test_server_which_declines_leadership_starts_no_election) {
     BOOST_CHECK(A.is_follower());
     BOOST_CHECK_EQUAL(A.get_current_term(), term);
 }
+
+// A follower keeps the commit index which its leader sends in append requests,
+// even beyond its own log, so that it can wait until it has caught up.
+BOOST_AUTO_TEST_CASE(test_follower_keeps_the_leader_commit_idx) {
+    server_id A_id = id(), B_id = id(), C_id = id();
+
+    raft::configuration cfg = config_from_ids({A_id, B_id, C_id});
+    raft::log log(raft::snapshot_descriptor{.idx = index_t{999}, .config = cfg});
+    log.emplace_back(seastar::make_lw_shared<raft::log_entry>(raft::log_entry{term_t{10}, index_t{1000}}));
+    log.stable_to(log.last_idx());
+
+    fsm_debug A(A_id, term_t{10}, server_id{}, std::move(log), trivial_failure_detector, fsm_cfg);
+    BOOST_REQUIRE(A.is_follower());
+    BOOST_CHECK(!A.leader_commit_idx());
+
+    // A snapshot doesn't tell how far the leader has committed since it took it.
+    A.step(B_id, raft::install_snapshot{term_t{10},
+            raft::snapshot_descriptor{.idx = index_t{1500}, .term = term_t{10}, .config = cfg}});
+    BOOST_REQUIRE_EQUAL(A.current_leader(), B_id);
+    BOOST_CHECK(!A.leader_commit_idx());
+
+    // A rejects a request beyond its log, but keeps the leader's commit index.
+    A.step(B_id, raft::append_request{term_t{10}, index_t{2000}, term_t{10}, index_t{1800}});
+    BOOST_CHECK(A.leader_commit_idx() == index_t{1800});
+    BOOST_CHECK_LT(A.commit_idx(), index_t{1800});
+
+    // An older request, which came late, doesn't lower it.
+    A.step(B_id, raft::append_request{term_t{10}, index_t{1500}, term_t{10}, index_t{1700}});
+    BOOST_CHECK(A.leader_commit_idx() == index_t{1800});
+
+    // A forgets it together with the leader.
+    A.forget_leader();
+    BOOST_CHECK(!A.leader_commit_idx());
+    A.step(B_id, raft::append_request{term_t{10}, index_t{1500}, term_t{10}, index_t{1800}});
+    BOOST_CHECK(A.leader_commit_idx() == index_t{1800});
+
+    // A new leader replaces it, even with a lower index.
+    A.step(C_id, raft::append_request{term_t{11}, index_t{1500}, term_t{10}, index_t{1600}});
+    BOOST_REQUIRE_EQUAL(A.current_leader(), C_id);
+    BOOST_CHECK(A.leader_commit_idx() == index_t{1600});
+}
+
+// A candidate knows no leader, and a leader knows its own commit index.
+BOOST_AUTO_TEST_CASE(test_leader_commit_idx_of_a_candidate_and_a_leader) {
+    server_id A_id = id(), B_id = id();
+
+    raft::log log(raft::snapshot_descriptor{.idx = index_t{0}, .config = config_from_ids({A_id, B_id})});
+    auto A = create_follower(A_id, raft::log(log));
+    auto B = create_follower(B_id, raft::log(log));
+
+    election_timeout(A);
+    BOOST_REQUIRE(A.is_candidate());
+    BOOST_CHECK(!A.leader_commit_idx());
+
+    communicate(A, B);
+    BOOST_REQUIRE(A.is_leader());
+    BOOST_CHECK(A.leader_commit_idx() == A.commit_idx());
+}

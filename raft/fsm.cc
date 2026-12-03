@@ -1156,6 +1156,14 @@ void fsm::append_entries(server_id from, append_request&& request) {
 
     SCYLLA_ASSERT(is_follower());
 
+    // advance_commit_idx() below clamps the leader's commit index to our log,
+    // so keep it as the leader sent it (see leader_commit_idx()). Do it before
+    // the log matching check: a lagging follower rejects the request, and must
+    // still learn how far it has to catch up. Requests may come out of order,
+    // so keep the highest index.
+    auto& leader_commit_idx = follower_state().leader_commit_idx;
+    leader_commit_idx = std::max(leader_commit_idx.value_or(index_t{0}), request.leader_commit_idx);
+
     // Ensure log matching property, even if we append no entries.
     // 3.5
     // Until the leader has discovered where it and the
