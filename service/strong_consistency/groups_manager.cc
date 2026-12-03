@@ -553,7 +553,7 @@ void groups_manager::schedule_raft_groups_deletion(bool all, log_disposition dis
     for (auto it = _raft_groups.begin(); it != _raft_groups.end(); ) {
         const auto next = std::next(it);
         auto& [group_id, group_state] = *it;
-        if (all || !group_state.has_tablet) {
+        if (all || !group_state.tablet) {
             if (!group_state.gate->is_closed()) {
                 logger.debug("Deleting raft group {} because {}.", group_id,
                         all ? "the node is shutting down" : "its tablet left this shard, a resize replaced it, or its table was dropped");
@@ -1274,7 +1274,7 @@ void groups_manager::update(token_metadata_ptr new_tm) {
     }
 
     for (auto& [id, state]: _raft_groups) {
-        state.has_tablet = false;
+        state.tablet.reset();
     }
     drop_dropped_tables_metrics();
 
@@ -1313,7 +1313,7 @@ void groups_manager::update(token_metadata_ptr new_tm) {
             if (!table || !hosts_raft_group(tablet_map.get_tablet_info(tid), tablet_map.get_tablet_transition_info(tid), this_replica)) {
                 // Either the table no longer exists, the tablet has no replica on
                 // this node, or a migration has ended this node's membership in the
-                // group. Leaving has_tablet false schedules the deletion of the raft
+                // group. Leaving `tablet` unset schedules the deletion of the raft
                 // server below.
                 continue;
             }
@@ -1343,7 +1343,7 @@ void groups_manager::update(token_metadata_ptr new_tm) {
             const auto tablet = global_tablet_id{table_id, tid};
 
             auto& state = _raft_groups[id];
-            state.has_tablet = true;
+            state.tablet = tablet;
             // During a migration within the rack, both the leaving and the pending replica may
             // be listed; Raft takes whichever is a voter.
             auto priority_members = preferred_leaders(*preferred_rack,
