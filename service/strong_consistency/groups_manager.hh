@@ -156,7 +156,10 @@ class groups_manager : public peering_sharded_service<groups_manager> {
     // `server_control_op` is available. Dereference it only via
     // try_acquire_server(), acquire_server(), or from a control operation.
     struct raft_group_state : public boost::intrusive::list_base_hook<boost::intrusive::link_mode<boost::intrusive::auto_unlink>> {
-        bool has_tablet = false;
+        // The tablet the group serves, or the resizing parent tablet of a child group.
+        // update() sets it for every group it finds hosted on this shard, and resets it
+        // for the others, which it then deletes.
+        std::optional<locator::global_tablet_id> tablet;
         lw_shared_ptr<gate> gate = nullptr;
         raft::server* server = nullptr;
         // Of the table of this tablet; expires when the table is dropped.
