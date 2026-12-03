@@ -263,6 +263,7 @@ public:
     term_t get_current_term() const override;
     future<> read_barrier(seastar::abort_source* as) override;
     future<> wait_for_apply(index_t idx, seastar::abort_source* as) override;
+    future<> wait_for_leader_commit(seastar::abort_source* as, logical_clock::duration max_leader_wait) override;
     void wait_until_candidate() override;
     future<> wait_election_done() override;
     future<> wait_log_idx_term(std::pair<index_t, term_t> idx_log) override;
@@ -511,6 +512,13 @@ private:
     // Triggered on the next tick, used to delay retries in add_entry, modify_config, read_barrier.
     std::optional<shared_promise<>> _tick_promise;
     future<> wait_for_next_tick(seastar::abort_source* as);
+
+    // Waits until this server knows the leader's commit index, and then until it
+    // has applied it; see fsm::leader_commit_idx().
+    future<> apply_leader_commit_idx(seastar::abort_source& as);
+    // Aborts `as` and stores no_known_leader in `ex` once this server has known no
+    // leader for `max_leader_wait` ticks in a row. Returns when `as` is aborted.
+    future<> abort_without_leader(logical_clock::duration max_leader_wait, seastar::abort_source& as, std::exception_ptr& ex);
 
 
     seastar::named_gate _do_on_leader_gate;
@@ -2100,6 +2108,71 @@ future<> server_impl::wait_for_apply(index_t idx, abort_source* as) {
             SCYLLA_ASSERT(it->second.abort);
         }
         co_await it->second.promise.get_future();
+    }
+}
+
+future<> server_impl::wait_for_leader_commit(seastar::abort_source* as, logical_clock::duration max_leader_wait) {
+    check_not_aborted();
+
+    abort_source wait_as;
+    optimized_optional<abort_source::subscription> sub;
+    if (as) {
+        sub = as->subscribe([&wait_as] () noexcept {
+            wait_as.request_abort();
+        });
+        if (!sub) {
+            throw request_aborted(format("Aborted before waiting for the leader's commit index on server: {}", _id));
+        }
+    }
+
+    std::exception_ptr leader_ex;
+    auto watcher = abort_without_leader(max_leader_wait, wait_as, leader_ex);
+    auto f = co_await coroutine::as_future(apply_leader_commit_idx(wait_as));
+    // Stops the watcher.
+    wait_as.request_abort();
+    co_await std::move(watcher);
+    if (f.failed() && leader_ex) {
+        f.ignore_ready_future();
+        std::rethrow_exception(leader_ex);
+    }
+    co_return co_await std::move(f);
+}
+
+future<> server_impl::apply_leader_commit_idx(seastar::abort_source& as) {
+    // The fsm learns the index from an append request, which may come at any
+    // time. Checking on each tick is enough: it delays the wait by a tick at most.
+    auto idx = _fsm->leader_commit_idx();
+    while (!idx) {
+        co_await wait_for_next_tick(&as);
+        idx = _fsm->leader_commit_idx();
+    }
+    logger.trace("[{}] wait_for_leader_commit: the leader's commit index is {}, applied index {}",
+            _tag, *idx, _applied_idx);
+    // The entries up to `idx` are committed, so a new leader has them too. So the
+    // wait goes on if the leader changes.
+    co_await wait_for_apply(*idx, &as);
+}
+
+future<> server_impl::abort_without_leader(logical_clock::duration max_leader_wait, seastar::abort_source& as,
+        std::exception_ptr& ex) {
+    logical_clock::duration without_leader{0};
+    try {
+        while (true) {
+            co_await wait_for_next_tick(&as);
+            if (_fsm->current_leader()) {
+                without_leader = logical_clock::duration{0};
+                continue;
+            }
+            without_leader += logical_clock::duration{1};
+            if (without_leader >= max_leader_wait) {
+                logger.trace("[{}] no leader is known after {} ticks", _tag, without_leader.count());
+                ex = std::make_exception_ptr(no_known_leader(_id, without_leader));
+                as.request_abort();
+                co_return;
+            }
+        }
+    } catch (...) {
+        // `as` was aborted, or the server stopped.
     }
 }
 

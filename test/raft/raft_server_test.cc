@@ -840,6 +840,153 @@ SEASTAR_THREAD_TEST_CASE(test_wait_for_leader_with_reset) {
     BOOST_CHECK(follower.current_leader() != raft::server_id{});
 }
 
+// Holds the applies of server `id` while the returned object lives. Call
+// apply_entered.wait() after an add_entry() to know that they are held.
+static auto hold_applies(size_t id) {
+    delay_apply = to_raft_id(id);
+    return defer([] noexcept {
+        delay_apply.reset();
+        if (apply_release.waiters()) {
+            apply_release.signal();
+        }
+    });
+}
+
+// A follower which lags behind, and knows no leader, as after a restart, waits
+// until a leader contacts it, and then until it applies what the leader committed.
+SEASTAR_THREAD_TEST_CASE(test_wait_for_leader_commit_catches_up) {
+    auto cluster = get_default_cluster(test_case{ .nodes = 3 });
+    cluster.start_all().get();
+    auto stop = defer([&cluster] noexcept { cluster.stop_all().get(); });
+
+    auto& leader = cluster.get_server(0);
+    auto& follower = cluster.get_server(1);
+    follower.wait_for_leader(nullptr).get();
+
+    // Without ticks, the follower doesn't campaign while it's cut off.
+    cluster.pause_tickers();
+    cluster.disconnect(1);
+    leader.add_entry(create_command(1), raft::wait_type::committed, nullptr).get();
+    const auto last_idx = leader.log_last_idx_term().first;
+    BOOST_REQUIRE_LT(follower.log_last_idx_term().first, last_idx);
+
+    // Forget the leader, and with it its commit index.
+    abort_source leader_as;
+    auto leader_known = follower.wait_for_leader(&leader_as, true);
+    BOOST_REQUIRE(follower.current_leader() == raft::server_id{});
+
+    auto wait = follower.wait_for_leader_commit(nullptr, 2 * raft::ELECTION_TIMEOUT);
+    BOOST_REQUIRE(!wait.available());
+
+    cluster.restart_tickers().get();
+    cluster.connect_all();
+    wait.get();
+    // The follower has applied what the leader committed while it was cut off.
+    BOOST_CHECK(follower.wait_for_apply(last_idx, nullptr).available());
+    leader_known.get();
+}
+
+// The wait gives up when the group loses its majority before the follower learns
+// the leader's commit index.
+SEASTAR_THREAD_TEST_CASE(test_wait_for_leader_commit_gives_up_without_a_leader) {
+    auto cluster = get_default_cluster(test_case{ .nodes = 5 });
+    cluster.start_all().get();
+    auto stop = defer([&cluster] noexcept { cluster.stop_all().get(); });
+
+    auto& follower = cluster.get_server(1);
+    follower.wait_for_leader(nullptr).get();
+
+    // The follower can't reach the leader, and it and server 2 can't elect one.
+    for (size_t i : {0, 3, 4}) {
+        cluster.disconnect(i);
+    }
+    // Forget the leader, and with it its commit index.
+    abort_source leader_as;
+    auto leader_known = follower.wait_for_leader(&leader_as, true);
+
+    BOOST_CHECK_THROW(follower.wait_for_leader_commit(nullptr, 2 * raft::ELECTION_TIMEOUT).get(), raft::no_known_leader);
+
+    leader_as.request_abort();
+    BOOST_CHECK_THROW(leader_known.get(), raft::request_aborted);
+}
+
+// The wait gives up when the group loses its majority while the follower waits to
+// apply the leader's commit index. The entries it waits for come only from a leader.
+SEASTAR_THREAD_TEST_CASE(test_wait_for_leader_commit_gives_up_without_a_leader_while_waiting_to_apply) {
+    auto cluster = get_default_cluster(test_case{ .nodes = 5 });
+    cluster.start_all().get();
+    auto stop = defer([&cluster] noexcept { cluster.stop_all().get(); });
+
+    auto& leader = cluster.get_server(0);
+    auto& follower = cluster.get_server(1);
+    follower.wait_for_leader(nullptr).get();
+
+    // The follower learns that the entry is committed, but can't apply it.
+    auto release_apply = hold_applies(1);
+    leader.add_entry(create_command(1), raft::wait_type::committed, nullptr).get();
+    apply_entered.wait().get();
+
+    auto wait = follower.wait_for_leader_commit(nullptr, 2 * raft::ELECTION_TIMEOUT);
+    BOOST_REQUIRE(!wait.available());
+
+    // The follower can't reach the leader, and it and server 2 can't elect one.
+    for (size_t i : {0, 3, 4}) {
+        cluster.disconnect(i);
+    }
+    BOOST_CHECK_THROW(wait.get(), raft::no_known_leader);
+}
+
+// A leader change doesn't end the wait, as long as a new leader comes in time.
+SEASTAR_THREAD_TEST_CASE(test_wait_for_leader_commit_survives_a_leader_change) {
+    auto cluster = get_default_cluster(test_case{ .nodes = 3 });
+    cluster.start_all().get();
+    auto stop = defer([&cluster] noexcept { cluster.stop_all().get(); });
+
+    auto& leader = cluster.get_server(0);
+    auto& follower = cluster.get_server(1);
+    follower.wait_for_leader(nullptr).get();
+
+    auto release_apply = hold_applies(1);
+    leader.add_entry(create_command(1), raft::wait_type::committed, nullptr).get();
+    apply_entered.wait().get();
+
+    auto wait = follower.wait_for_leader_commit(nullptr, 2 * raft::ELECTION_TIMEOUT);
+    BOOST_REQUIRE(!wait.available());
+
+    leader.stepdown(2 * raft::ELECTION_TIMEOUT, to_raft_id(2)).get();
+    BOOST_REQUIRE(eventually_true([&follower] { return follower.current_leader() == to_raft_id(2); }));
+    BOOST_REQUIRE(!wait.available());
+
+    release_apply.cancel();
+    delay_apply.reset();
+    apply_release.signal();
+    wait.get();
+}
+
+// An abort ends the wait.
+SEASTAR_THREAD_TEST_CASE(test_wait_for_leader_commit_aborts) {
+    auto cluster = get_default_cluster(test_case{ .nodes = 3 });
+    cluster.start_all().get();
+    auto stop = defer([&cluster] noexcept { cluster.stop_all().get(); });
+
+    auto& leader = cluster.get_server(0);
+    auto& follower = cluster.get_server(1);
+    follower.wait_for_leader(nullptr).get();
+
+    auto release_apply = hold_applies(1);
+    leader.add_entry(create_command(1), raft::wait_type::committed, nullptr).get();
+    apply_entered.wait().get();
+
+    abort_source as;
+    auto wait = follower.wait_for_leader_commit(&as, 2 * raft::ELECTION_TIMEOUT);
+    BOOST_REQUIRE(!wait.available());
+    as.request_abort();
+    BOOST_CHECK_THROW(wait.get(), raft::request_aborted);
+
+    // An abort before the wait ends it at once.
+    BOOST_CHECK_THROW(follower.wait_for_leader_commit(&as, 2 * raft::ELECTION_TIMEOUT).get(), raft::request_aborted);
+}
+
 // A call to raft::server::wait_for_state_change should complete with
 // raft::stopped_error if the server has been aborted, regardless
 // of the state of the passed abort_source.

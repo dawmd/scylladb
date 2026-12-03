@@ -282,6 +282,32 @@ public:
     //     Thrown if abort() was called on the server instance.
     virtual future<> wait_for_apply(index_t idx, seastar::abort_source* as) = 0;
 
+    // Waits until this server has applied the entries which its leader had committed
+    // when it last heard from the leader (see fsm::leader_commit_idx()). A server whose
+    // log lags behind has then caught up with the leader, as of that moment.
+    //
+    // Unlike read_barrier, it sends no messages: the leader's append requests carry
+    // its commit index. So it doesn't confirm that the leader still leads.
+    //
+    // A server which knows no leader waits until a leader sends it an append request.
+    // Without a leader, the entries it waits for may never come, e.g. when the group
+    // has lost its majority. So it gives up once this server has known no leader for
+    // `max_leader_wait` ticks in a row. A leader change doesn't end the wait, as long
+    // as a new leader comes in time. A leader which lost its quorum, but which the
+    // failure detector still sees alive, still counts as a leader.
+    //
+    // The caller may pass a pointer to an abort_source to make the operation abortable.
+    // If it passes nullptr, the operation is unabortable.
+    //
+    // Exceptions:
+    // raft::no_known_leader
+    //     Thrown if this server has known no leader for `max_leader_wait` ticks.
+    // raft::request_aborted
+    //     Thrown if abort is requested before the operation finishes.
+    // raft::stopped_error
+    //     Thrown if abort() was called on the server instance.
+    virtual future<> wait_for_leader_commit(seastar::abort_source* as, logical_clock::duration max_leader_wait) = 0;
+
     // Initiate leader stepdown process.
     // If target is specified, the leadership transfer will be attempted to that target only.
     // The target must be a voting member of the current configuration other than the leader

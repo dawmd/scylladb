@@ -322,6 +322,11 @@ struct request_aborted : public error {
     request_aborted(const std::string& error_msg) : error(error_msg) {}
 };
 
+struct no_known_leader : public error {
+    no_known_leader(server_id id, logical_clock::duration waited)
+        : error(fmt::format("Server {} has known no leader for {} ticks", id, waited.count())) {}
+};
+
 inline bool is_uncertainty(const std::exception& e) {
     return dynamic_cast<const commit_status_unknown*>(&e) ||
            dynamic_cast<const stopped_error*>(&e);
