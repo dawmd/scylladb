@@ -4645,3 +4645,221 @@ async def test_repair_refused(manager: ScyllaClusterManager):
     for (log, mark), server in zip(zip(logs, marks), servers):
         matches = await log.grep(f"tablet repair .* tablet={sc_table_id}:", from_mark=mark)
         assert not matches, f"Repair for table_id={sc_table_id} on {server.ip_addr}"
+
+
+@pytest.mark.skip_mode(mode='release', reason='error injections are not supported in release mode')
+async def test_restarted_replica_catches_up_before_serving(manager: ScyllaClusterManager):
+    """A restarted replica must catch up with the leaders of its tablet raft groups
+    before it finishes booting. Otherwise a rolling restart could take down the next
+    node while this one still lags, and the leader couldn't commit writes until this
+    replica caught up.
+    """
+    servers = await manager.servers_add(3, cmdline=DEFAULT_CMDLINE, auto_rack_dc='dc1')
+    (cql, hosts) = await manager.get_ready_cql(servers)
+    restarted = servers[2]
+    # A split or a merge would replace the raft group whose log lines we look for.
+    await manager.disable_tablet_balancing()
+
+    ks = await create_new_test_keyspace(cql, "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 3} "
+                                             "AND tablets = {'initial': 1} "
+                                             "AND consistency = 'global'")
+    await cql.run_async(f"CREATE TABLE {ks}.test (pk int PRIMARY KEY, c int)")
+    group_id = await get_table_raft_group_id(manager, ks, 'test')
+    caught_up = rf"catch_up_groups\(\): group id {group_id}: caught up"
+
+    logger.info("Writing while the replica is down")
+    await manager.server_stop_gracefully(restarted.server_id)
+    for pk in range(10):
+        await cql.run_async(f"INSERT INTO {ks}.test (pk, c) VALUES ({pk}, {pk})", host=hosts[0])
+
+    logger.info("Restarting the replica with its catch-up paused")
+    await manager.server_update_config(restarted.server_id, "error_injections_at_startup", ["sc_catch_up_groups_pause"])
+    log = await manager.server_open_log(restarted.server_id)
+    mark = await log.mark()
+    start_task = asyncio.create_task(manager.server_start(restarted.server_id))
+    await manager.api.wait_for_injection_enter(restarted.ip_addr, "sc_catch_up_groups_pause",
+                                               deadline=time.time() + 120)
+
+    # The replica got the entries written while it was down, now that its group started.
+    # Make it fall behind again: block its applies and write once more.
+    await manager.api.enable_injection(restarted.ip_addr, "strong_consistency_state_machine_wait_before_apply", one_shot=True)
+    await cql.run_async(f"INSERT INTO {ks}.test (pk, c) VALUES (10, 10)", host=hosts[0])
+    await manager.api.wait_for_injection_enter(restarted.ip_addr, "strong_consistency_state_machine_wait_before_apply",
+                                               deadline=time.time() + 60)
+
+    logger.info("Letting the catch-up run while the replica can't apply")
+    await manager.api.message_injection(restarted.ip_addr, "sc_catch_up_groups_pause")
+    await asyncio.sleep(1)
+    assert not await log.grep(caught_up, from_mark=mark), \
+        "The catch-up ended while the replica couldn't apply the leader's entries"
+    assert not start_task.done(), "The replica finished booting before it caught up"
+
+    logger.info("Unblocking the applies")
+    await manager.api.message_injection(restarted.ip_addr, "strong_consistency_state_machine_wait_before_apply")
+    await start_task
+    await log.wait_for(caught_up, from_mark=mark, timeout=60)
+
+    logger.info("Stopping another replica: the leader and the restarted replica form a quorum")
+    await manager.server_stop_gracefully(servers[1].server_id)
+    await cql.run_async(f"INSERT INTO {ks}.test (pk, c) VALUES (11, 11)", host=hosts[0])
+
+
+@pytest.mark.skip_mode(mode='release', reason='error injections are not supported in release mode')
+async def test_restarted_leaving_replica_skips_catch_up(manager: ScyllaClusterManager):
+    """A leaving replica restarted at use_new still hosts the tablet's raft group, but
+    the migration has removed it from the group's configuration. No leader contacts it,
+    so it would never learn the leader's commit index. The boot must skip its catch-up
+    instead of waiting until it gives up on the leader.
+    """
+    # Disables tablet balancing.
+    servers, cql, hosts, host_ids = await boot_cluster_led_from_rack3(manager)
+
+    ks = await create_new_test_keyspace(cql, "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 3} "
+                                             "AND tablets = {'initial': 1} "
+                                             "AND consistency = 'global'")
+    await cql.run_async(f"CREATE TABLE {ks}.test (pk int PRIMARY KEY, c int)")
+    await cql.run_async(f"INSERT INTO {ks}.test (pk, c) VALUES (0, 0)")
+    group_id = await get_table_raft_group_id(manager, ks, 'test')
+
+    tablets = await get_all_tablet_replicas(manager, servers[0], ks, 'test')
+    assert len(tablets) == 1
+    tablet_token = tablets[0].last_token
+    rack3 = host_ids[:2]
+    src_host_id, src_shard = next((h, s) for h, s in tablets[0].replicas if h in rack3)
+    dst_host_id = next(h for h in rack3 if h != src_host_id)
+    src_server = servers[host_ids.index(src_host_id)]
+    dst_server = servers[host_ids.index(dst_host_id)]
+    # The replica in rack1, which stays a voter, so it syncs the configuration at every stage.
+    rack1_server = servers[2]
+
+    # Park the migration in sc_snapshot_transfer, so that the pause below can be armed
+    # once the rack1 replica has synced at sc_become_voter: it then pauses at use_new.
+    dst_log = await manager.server_open_log(dst_server.server_id)
+    mark = await dst_log.mark()
+    await manager.api.enable_injection(dst_server.ip_addr, "sc_wait_for_snapshot_transfer", one_shot=True)
+
+    logger.info(f"Migrating replica from {src_host_id}:{src_shard} to {dst_host_id}:0")
+    # Not through the leaving replica: its restart would abort the request.
+    move_task = asyncio.create_task(
+        manager.api.move_tablet(dst_server.ip_addr, ks, 'test', src_host_id, src_shard, dst_host_id, 0, tablet_token))
+    await dst_log.wait_for("sc_wait_for_snapshot_transfer: waiting for message", from_mark=mark, timeout=60)
+
+    rack1_log = await manager.server_open_log(rack1_server.server_id)
+    rack1_mark = await rack1_log.mark()
+    await manager.api.message_injection(dst_server.ip_addr, "sc_wait_for_snapshot_transfer")
+    await rack1_log.wait_for(f"Completed sync_raft_group_config for tablet .*, group id {group_id}, at stage write_both_read_new",
+                             from_mark=rack1_mark, timeout=60)
+
+    logger.info("Holding the migration at use_new")
+    rack1_mark = await rack1_log.mark()
+    # Not one-shot: if the leaving replica is the topology coordinator, its restart has
+    # another coordinator resend the sync, which must wait too. Every wait ends with the
+    # first message.
+    await manager.api.enable_injection(rack1_server.ip_addr, "sc_pause_after_config_sync", one_shot=False)
+    await rack1_log.wait_for("sc_pause_after_config_sync: waiting for message", from_mark=rack1_mark, timeout=60)
+    tablet_info = await get_tablet_info(manager, servers[0], ks, 'test', tablet_token)
+    assert tablet_info.stage == "use_new", f"Expected to be held at use_new, got {tablet_info.stage}"
+
+    logger.info(f"Restarting the leaving replica {src_host_id}")
+    # Make sure the leaving replica restarts knowing the stage.
+    await read_barrier(manager.api, src_server.ip_addr)
+    await manager.server_stop_gracefully(src_server.server_id)
+    src_log = await manager.server_open_log(src_server.server_id)
+    src_mark = await src_log.mark()
+    # Well below the five minutes after which the boot gives up on the catch-up.
+    await asyncio.wait_for(manager.server_start(src_server.server_id), timeout=120)
+    await src_log.wait_for(rf"catch_up_groups\(\): group id {group_id}: this replica is not a voter of tablet .* at stage use_new, skipping",
+                           from_mark=src_mark, timeout=10)
+
+    logger.info("Letting the migration finish")
+    await manager.api.message_injection(rack1_server.ip_addr, "sc_pause_after_config_sync")
+    await manager.api.disable_injection(rack1_server.ip_addr, "sc_pause_after_config_sync")
+    await move_task
+    await cql.run_async(f"INSERT INTO {ks}.test (pk, c) VALUES (1, 1)", host=hosts[host_ids.index(dst_host_id)])
+
+
+async def test_restarted_replica_without_majority_skips_catch_up(manager: ScyllaClusterManager):
+    """A replica restarted while its tablet raft group has lost its majority finds no
+    leader to catch up with. The boot must skip the catch-up instead of waiting until
+    it gives up on it.
+    """
+    servers = await manager.servers_add(3, cmdline=DEFAULT_CMDLINE, auto_rack_dc='dc1')
+    # They keep the majority of group 0 while two of the replicas are down.
+    await manager.servers_add(2, cmdline=DEFAULT_CMDLINE, config={'join_ring': False},
+                              property_file={'dc': 'dc1', 'rack': 'rack1'})
+    cql, _ = await manager.get_ready_cql(servers)
+    restarted = servers[2]
+    # A split or a merge would replace the raft group whose log lines we look for.
+    await manager.disable_tablet_balancing()
+
+    ks = await create_new_test_keyspace(cql, "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 3} "
+                                             "AND tablets = {'initial': 1} "
+                                             "AND consistency = 'global'")
+    await cql.run_async(f"CREATE TABLE {ks}.test (pk int PRIMARY KEY, c int)")
+    await cql.run_async(f"INSERT INTO {ks}.test (pk, c) VALUES (0, 0)")
+    group_id = await get_table_raft_group_id(manager, ks, 'test')
+
+    logger.info("Stopping all the replicas")
+    await manager.server_stop_gracefully(restarted.server_id)
+    for server in servers[:2]:
+        await manager.server_stop(server.server_id, convict=False)
+
+    logger.info("Restarting one replica")
+    log = await manager.server_open_log(restarted.server_id)
+    mark = await log.mark()
+    # Well below the five minutes after which the boot gives up on the catch-up. The
+    # group's start waits a minute for its first leader.
+    await asyncio.wait_for(manager.server_start(restarted.server_id), timeout=150)
+    await log.wait_for(rf"catch_up_groups\(\): group id {group_id}: no leader is known, skipping",
+                       from_mark=mark, timeout=10)
+
+
+@pytest.mark.skip_mode(mode='release', reason='error injections are not supported in release mode')
+async def test_restarted_replica_skips_catch_up_when_the_group_loses_its_majority(manager: ScyllaClusterManager):
+    """A restarted replica learned the leader's commit index and waits to apply it.
+    Then its tablet raft group loses its majority, so the entries it waits for never
+    come. The boot must skip the catch-up instead of waiting until it gives up on it.
+    """
+    servers = await manager.servers_add(3, cmdline=DEFAULT_CMDLINE, auto_rack_dc='dc1')
+    # They keep the majority of group 0 while two of the replicas are down.
+    await manager.servers_add(2, cmdline=DEFAULT_CMDLINE, config={'join_ring': False},
+                              property_file={'dc': 'dc1', 'rack': 'rack1'})
+    cql, hosts = await manager.get_ready_cql(servers)
+    restarted = servers[2]
+    # A split or a merge would replace the raft group whose log lines we look for.
+    await manager.disable_tablet_balancing()
+
+    ks = await create_new_test_keyspace(cql, "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 3} "
+                                             "AND tablets = {'initial': 1} "
+                                             "AND consistency = 'global'")
+    await cql.run_async(f"CREATE TABLE {ks}.test (pk int PRIMARY KEY, c int)")
+    group_id = await get_table_raft_group_id(manager, ks, 'test')
+
+    logger.info("Restarting a replica with its catch-up paused")
+    await manager.server_stop_gracefully(restarted.server_id)
+    await manager.server_update_config(restarted.server_id, "error_injections_at_startup", ["sc_catch_up_groups_pause"])
+    log = await manager.server_open_log(restarted.server_id)
+    mark = await log.mark()
+    start_task = asyncio.create_task(manager.server_start(restarted.server_id))
+    await manager.api.wait_for_injection_enter(restarted.ip_addr, "sc_catch_up_groups_pause",
+                                               deadline=time.time() + 120)
+
+    # Make the replica fall behind: block its applies and write.
+    await manager.api.enable_injection(restarted.ip_addr, "strong_consistency_state_machine_wait_before_apply", one_shot=True)
+    await cql.run_async(f"INSERT INTO {ks}.test (pk, c) VALUES (0, 0)", host=hosts[0])
+    await manager.api.wait_for_injection_enter(restarted.ip_addr, "strong_consistency_state_machine_wait_before_apply",
+                                               deadline=time.time() + 60)
+
+    logger.info("Letting the catch-up start waiting to apply")
+    await manager.api.message_injection(restarted.ip_addr, "sc_catch_up_groups_pause")
+    await asyncio.sleep(1)
+    assert not start_task.done(), "The replica finished booting before it caught up"
+
+    logger.info("Stopping the other two replicas")
+    for server in servers[:2]:
+        await manager.server_stop(server.server_id, convict=False)
+    # Well below the five minutes after which the boot gives up on the catch-up.
+    await asyncio.wait_for(start_task, timeout=60)
+    await log.wait_for(rf"catch_up_groups\(\): group id {group_id}: no leader is known, skipping",
+                       from_mark=mark, timeout=10)
+    await manager.api.message_injection(restarted.ip_addr, "strong_consistency_state_machine_wait_before_apply")

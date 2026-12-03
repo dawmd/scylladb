@@ -37,6 +37,8 @@
 #include <seastar/coroutine/parallel_for_each.hh>
 #include <seastar/coroutine/maybe_yield.hh>
 #include <seastar/coroutine/as_future.hh>
+#include <seastar/core/sleep.hh>
+#include <seastar/core/when_all.hh>
 #include "utils/chain_abort_source.hh"
 #include "utils/exponential_backoff_retry.hh"
 #include "cql3/query_processor.hh"
@@ -572,6 +574,170 @@ future<> groups_manager::wait_for_groups_to_start(lowres_clock::time_point timeo
         auto& state = _starting_groups.front();
         co_await state.server_control_op.get_future(timeout); // the state is unlinked when this completes
     }
+}
+
+namespace {
+
+// Whether `replica` is a voter of the group's configuration at this stage, as the
+// stage's migration step makes it. Agrees with the configuration that
+// sync_raft_group_config() drives the group to, but tells replicas apart by shard
+// too: the leaving and the pending replica of an intra-node migration share a host.
+bool is_raft_voter(const locator::tablet_info& tinfo,
+        const locator::tablet_transition_info* trinfo,
+        const locator::tablet_replica& replica) {
+    if (!trinfo) {
+        return locator::contains(tinfo.replicas, replica);
+    }
+
+    switch (trinfo->stage) {
+        case tablet_transition_stage::start_migration:
+        case tablet_transition_stage::sc_add_nonvoter:
+        case tablet_transition_stage::sc_snapshot_transfer:
+        case tablet_transition_stage::sc_rollback:
+        case tablet_transition_stage::sc_remove_pending:
+        case tablet_transition_stage::cleanup_target:
+        case tablet_transition_stage::revert_migration:
+            return locator::contains(tinfo.replicas, replica);
+
+        case tablet_transition_stage::sc_become_voter:
+        case tablet_transition_stage::use_new:
+        case tablet_transition_stage::cleanup:
+        case tablet_transition_stage::end_migration:
+            return locator::contains(trinfo->next, replica);
+
+        // These stages don't change the group's configuration.
+        case tablet_transition_stage::write_both_read_old_fallback_cleanup:
+        case tablet_transition_stage::rebuild_repair:
+        case tablet_transition_stage::repair:
+        case tablet_transition_stage::end_repair:
+        case tablet_transition_stage::restore:
+            return locator::contains(tinfo.replicas, replica);
+    }
+    on_internal_error(logger, format("is_raft_voter: unknown tablet transition stage {}",
+            static_cast<int>(trinfo->stage)));
+}
+
+// How often catch_up_groups() checks that this replica is still a voter of a group.
+constexpr auto catch_up_voter_check_period = 1s;
+
+} // anonymous namespace
+
+std::optional<sstring> groups_manager::catch_up_skip_reason(const raft_group_state& state) const {
+    const auto& tm = _db.get_token_metadata();
+    if (!state.tablet || !tm.tablets().has_tablet_map(state.tablet->table)) {
+        return "the raft group is being deleted";
+    }
+    const auto tablet = *state.tablet;
+    const auto& tmap = tm.tablets().get_tablet_map(tablet.table);
+    const auto* trinfo = tmap.get_tablet_transition_info(tablet.tablet);
+    const auto this_replica = locator::tablet_replica{
+        .host = tm.get_my_id(),
+        .shard = this_shard_id(),
+    };
+    if (!is_raft_voter(tmap.get_tablet_info(tablet.tablet), trinfo, this_replica)) {
+        return fmt::format("this replica is not a voter of tablet {} {}",
+                tablet, trinfo ? fmt::format("at stage {}", trinfo->stage) : std::string("out of transition"));
+    }
+    return std::nullopt;
+}
+
+future<> groups_manager::stop_catch_up_unless_voter(raft::group_id gid, const raft_group_state& state,
+        abort_source& stop, abort_source& catch_up_as) {
+    while (true) {
+        auto slept = co_await coroutine::as_future(sleep_abortable(catch_up_voter_check_period, stop));
+        if (slept.failed()) {
+            // `stop` was aborted: the catch-up ended.
+            slept.ignore_ready_future();
+            co_return;
+        }
+        if (const auto reason = catch_up_skip_reason(state)) {
+            logger.debug("catch_up_groups(): group id {}: {}, stopping its catch-up", gid, *reason);
+            catch_up_as.request_abort();
+            co_return;
+        }
+    }
+}
+
+future<> groups_manager::catch_up_groups(abort_source& as) {
+    if (!_started || !_features.strongly_consistent_tables) {
+        co_return;
+    }
+
+    abort_source local_as;
+    const auto caller_sub = utils::chain_abort_source(local_as, as);
+    const auto stop_sub = utils::chain_abort_source(local_as, _as);
+
+    const auto start = lowres_clock::now();
+    size_t caught_up = 0;
+    size_t failed = 0;
+
+    logger.info("catch_up_groups(): catching up with the leaders of {} raft group(s)", _raft_groups.size());
+
+    co_await utils::get_local_injector().inject("sc_catch_up_groups_pause",
+            utils::wait_for_message(std::chrono::minutes(5)));
+
+    co_await coroutine::parallel_for_each(_raft_groups, [&] (auto& entry) -> future<> {
+        auto& [gid, state] = entry;
+
+        // The holder also pins the entry: its erase waits for the gate.
+        auto gate_holder = state.gate->try_hold();
+        if (!gate_holder) {
+            logger.debug("catch_up_groups(): group id {}: the raft group is being deleted, skipping", gid);
+            co_return;
+        }
+
+        if (const auto reason = catch_up_skip_reason(state)) {
+            logger.debug("catch_up_groups(): group id {}: {}, skipping", gid, *reason);
+            co_return;
+        }
+
+        abort_source group_as;
+        const auto local_sub = utils::chain_abort_source(group_as, local_as);
+
+        try {
+            // Groups start in the background. Wait for the start that created this gate, as
+            // acquire_server() does: the holder protects the server it creates. The start
+            // waits up to a minute for the group's first leader; see wait_for_first_leader().
+            co_await state.server_control_op.get_future(group_as);
+            raft_server srv(state, std::move(*gate_holder));
+            // Wait until this replica applies what the leader has committed. The leader
+            // sends its commit index with its append requests, so this sends no messages.
+            // A group which lost its majority has no leader, and wouldn't get one
+            // until enough replicas come back. Don't wait for it then. The wait
+            // leaves time for an election, e.g. after a leadership transfer.
+            abort_source watcher_as;
+            auto watcher = stop_catch_up_unless_voter(gid, state, watcher_as, group_as);
+            auto waited = co_await coroutine::as_future(srv.server().wait_for_leader_commit(&group_as, 3 * raft::ELECTION_TIMEOUT));
+            // Stops the watcher.
+            watcher_as.request_abort();
+            co_await when_all_succeed(std::move(waited), std::move(watcher)).discard_result();
+            ++caught_up;
+            logger.debug("catch_up_groups(): group id {}: caught up", gid);
+        } catch (const raft::no_known_leader&) {
+            ++failed;
+            logger.warn("catch_up_groups(): group id {}: no leader is known, skipping", gid);
+        } catch (const raft::stopped_error&) {
+            // The manager is stopping, or the group is being deleted.
+            ++failed;
+            logger.debug("catch_up_groups(): group id {}: the raft server stopped, skipping: {:t}",
+                gid, std::current_exception());
+        } catch (...) {
+            if (_as.abort_requested()) {
+                ++failed;
+                logger.debug("catch_up_groups(): group id {}: stopped, the manager is stopping: {:t}",
+                    gid, std::current_exception());
+            } else if (group_as.abort_requested() && !local_as.abort_requested()) {
+                // stop_catch_up_unless_voter() stopped it, and logged why.
+            } else {
+                ++failed;
+                logger.warn("catch_up_groups(): group id {}: failed to catch up with the leader: {:t}",
+                    gid, std::current_exception());
+            }
+        }
+    });
+
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(lowres_clock::now() - start);
+    logger.info("catch_up_groups(): {} raft group(s) caught up, {} failed to, in {}", caught_up, failed, elapsed);
 }
 
 future<> groups_manager::cleanup_group(global_tablet_id tablet, raft::group_id group_id) {
